@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Queue;
 use Statamic\Events\EntrySaved;
+use Statamic\Events\EntrySaving;
 use Statamic\Facades\Blueprint;
 use Statamic\Facades\Collection;
 use Statamic\Facades\Entry;
@@ -165,6 +166,22 @@ it('saves through Statamic, so events run, as the person applying', function () 
     Event::assertDispatched(EntrySaved::class, fn (EntrySaved $e) => $e->entry->id() === 'p1');
 
     expect(Entry::find('p1')->get('updated_by'))->toBe('admin');
+});
+
+it('marks a refused entry save as failed and does not create a revision for it', function () {
+    config(['statamic.editions.pro' => true, 'statamic.revisions.enabled' => true, 'statamic.revisions.path' => $this->sweepPath.'/revisions']);
+    Collection::find('pages')->revisionsEnabled(true)->save();
+    makePage('p1', ['title' => 'Acme one']);
+    makePage('p2', ['title' => 'Acme two']);
+    $sweep = previewSweep();
+    Event::listen(EntrySaving::class, fn (EntrySaving $event) => $event->entry->id() === 'p1' ? false : null);
+
+    $sweep = applySweep($sweep, $this->admin);
+
+    expect(sweepOutcomes($sweep))->toBe(['entry::p1' => Applier::FAILED, 'entry::p2' => Applier::APPLIED])
+        ->and($sweep->applyTally[Applier::APPLIED])->toBe(1)
+        ->and(Entry::find('p1')->latestRevision())->toBeNull()
+        ->and(Entry::find('p2')->get('title'))->toBe('Apex two');
 });
 
 it('records a revision with the sweep\'s message where the collection keeps them', function () {

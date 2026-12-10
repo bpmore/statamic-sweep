@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Bpmore\Sweep\Content;
 
+use RuntimeException;
 use Statamic\Contracts\Auth\User;
 use Statamic\Contracts\Entries\Entry;
 
@@ -102,7 +103,9 @@ final class EntryItem implements Item
                 : $this->entry->set($handle, $value);
         }
 
-        $this->entry->updateLastModified($user)->save();
+        if ($this->entry->updateLastModified($user)->save() === false) {
+            throw new RuntimeException('Statamic refused to save this entry.');
+        }
 
         if ($this->entry->revisionsEnabled()) {
             $this->entry->makeRevision()->user($user)->message($message)->save();
