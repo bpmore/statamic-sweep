@@ -141,6 +141,14 @@ and listed as **Edited since the sweep, so not put back**, because putting the
 old text back would throw their work away. When that happens, the sweep is
 marked **Partly undone**.
 
+If Apply stops partway through, open the sweep in **Sweep history**. Once
+the worker stops, **Undo sweep** can restore changes it saved before it
+stopped. A restarted worker can finish the remaining work without saving
+the same change again. Sweep leaves a field alone when it cannot confirm
+what was written, and shows those fields as conflicts.
+If Undo itself stops, a field that already went back may appear as a
+conflict when you try again. Check its current value before editing it.
+
 After 30 days the list of changes is removed and the sweep can no longer be
 undone. It stays in the history.
 

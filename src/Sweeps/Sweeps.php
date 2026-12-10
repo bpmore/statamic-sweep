@@ -14,7 +14,6 @@ use Bpmore\Sweep\Jobs\ApplySweep;
 use Bpmore\Sweep\Jobs\SearchSweep;
 use Bpmore\Sweep\Jobs\UndoSweep;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Cache;
 use Statamic\Contracts\Auth\User;
 use Statamic\Facades\User as Users;
 use Throwable;
@@ -131,10 +130,10 @@ final class Sweeps
     {
         // Two people pressing Apply at once: the lock lets one through, and
         // the other then finds the sweep already applying.
-        $fresh = Cache::lock('sweep-'.$sweep->id, 10)->get(function () use ($sweep): ?Sweep {
+        $fresh = $this->store->withWriteLock($sweep->id, function () use ($sweep): ?Sweep {
             $fresh = $this->store->find($sweep->id);
 
-            if ($fresh === null || $fresh->status !== Status::Previewed) {
+            if ($fresh === null || $fresh->pruned || $fresh->status !== Status::Previewed) {
                 return null;
             }
 
@@ -150,47 +149,82 @@ final class Sweeps
         }
 
         $job = [$fresh->id, $user ? (string) $user->id() : null];
-        $now ? ApplySweep::dispatchSync(...$job) : ApplySweep::dispatch(...$job);
+        try {
+            $now ? ApplySweep::dispatchSync(...$job) : ApplySweep::dispatch(...$job);
+        } catch (Throwable $error) {
+            $this->writeFailed($fresh->id, Status::Applying, $error->getMessage());
+
+            throw $error;
+        }
 
         return true;
     }
 
     /** The queued half of apply(). */
-    public function runApply(string $id, ?string $userId): void
+    public function runApply(string $id, ?string $userId, bool $wait = false): bool
     {
-        $sweep = $this->store->find($id);
+        return $this->store->withWriteLock($id, function () use ($id, $userId): bool {
+            $sweep = $this->store->find($id);
 
-        if ($sweep === null || $sweep->status !== Status::Applying) {
-            return;
-        }
+            if ($sweep === null || $sweep->status !== Status::Applying) {
+                return true;
+            }
 
-        $user = $userId !== null ? Users::find($userId) : null;
+            $user = $userId !== null ? Users::find($userId) : null;
 
-        if ($userId !== null && $user === null) {
-            $this->fail($sweep, __('sweep::messages.error_applier_gone'));
+            if ($userId !== null && $user === null) {
+                $this->fail($sweep, __('sweep::messages.error_applier_gone'));
 
-            return;
-        }
+                return true;
+            }
 
-        try {
-            $this->applier->apply($id, $user);
-        } catch (Throwable $e) {
-            $this->fail($this->store->find($id) ?? $sweep, $e->getMessage());
+            try {
+                $sweep->applyStartedAt ??= Carbon::now()->toIso8601String();
+                $this->store->save($sweep);
+                $this->applier->apply($id, $user);
+            } catch (Throwable $e) {
+                $this->fail($this->store->find($id) ?? $sweep, $e->getMessage());
 
-            throw $e;
-        }
+                throw $e;
+            }
+
+            return true;
+        }, $wait) === true;
     }
 
-    /**
-     * Whether an applied sweep can still be undone: applied, and within the
-     * undo period config sets.
-     */
+    public function writeFailed(string $id, Status $status, string $message): void
+    {
+        $this->store->withWriteLock($id, function () use ($id, $status, $message): void {
+            $sweep = $this->store->find($id);
+
+            if ($sweep?->status === $status) {
+                $this->fail($sweep, $message);
+            }
+        });
+    }
+
     public function undoable(Sweep $sweep): bool
     {
-        return $sweep->status === Status::Applied
-            && ! $sweep->pruned
-            && $sweep->appliedAt !== null
-            && Carbon::parse($sweep->appliedAt)->addDays((int) config('sweep.undo_days', 30))->isFuture();
+        return $this->canUndo($sweep) && (
+            $sweep->status !== Status::Applying || ! $this->store->isWriteLocked($sweep->id)
+        );
+    }
+
+    private function canUndo(Sweep $sweep): bool
+    {
+        if ($sweep->pruned || ! Carbon::parse($sweep->appliedAt ?? $sweep->applyStartedAt ?? $sweep->createdAt)
+            ->addDays((int) config('sweep.undo_days', 30))->isFuture()) {
+            return false;
+        }
+
+        return match ($sweep->status) {
+            Status::Applied => $sweep->appliedAt !== null,
+            Status::Failed, Status::Applying => $sweep->appliedAt !== null
+                || ($sweep->applyTally[Applier::APPLIED] ?? 0) > 0
+                || ($sweep->applyTally[Applier::INTERRUPTED] ?? 0) > 0
+                || $this->store->hasApplyRecords($sweep->id),
+            default => false,
+        };
     }
 
     /**
@@ -211,14 +245,23 @@ final class Sweeps
                 continue;
             }
 
-            if (Carbon::parse($sweep->appliedAt ?? $sweep->createdAt)->isAfter($cutoff)) {
+            if (Carbon::parse($sweep->appliedAt ?? $sweep->applyStartedAt ?? $sweep->createdAt)->isAfter($cutoff)) {
                 continue;
             }
 
-            $this->store->deleteItems($sweep->id);
-            $sweep->pruned = true;
-            $this->store->save($sweep);
-            $pruned++;
+            $pruned += (int) $this->store->withWriteLock($sweep->id, function () use ($sweep, $cutoff): bool {
+                $fresh = $this->store->find($sweep->id);
+                if ($fresh === null || $fresh->pruned || $fresh->status->isWorking()
+                    || Carbon::parse($fresh->appliedAt ?? $fresh->applyStartedAt ?? $fresh->createdAt)->isAfter($cutoff)) {
+                    return false;
+                }
+
+                $this->store->deleteItems($fresh->id);
+                $fresh->pruned = true;
+                $this->store->save($fresh);
+
+                return true;
+            });
         }
 
         return $pruned;
@@ -230,10 +273,10 @@ final class Sweeps
      */
     public function undo(Sweep $sweep, ?User $user, bool $now = false): bool
     {
-        $fresh = Cache::lock('sweep-'.$sweep->id, 10)->get(function () use ($sweep): ?Sweep {
+        $fresh = $this->store->withWriteLock($sweep->id, function () use ($sweep): ?Sweep {
             $fresh = $this->store->find($sweep->id);
 
-            if ($fresh === null || ! $this->undoable($fresh)) {
+            if ($fresh === null || ! $this->canUndo($fresh)) {
                 return null;
             }
 
@@ -249,38 +292,48 @@ final class Sweeps
         }
 
         $job = [$fresh->id, $user ? (string) $user->id() : null];
-        $now ? UndoSweep::dispatchSync(...$job) : UndoSweep::dispatch(...$job);
+        try {
+            $now ? UndoSweep::dispatchSync(...$job) : UndoSweep::dispatch(...$job);
+        } catch (Throwable $error) {
+            $this->writeFailed($fresh->id, Status::Undoing, $error->getMessage());
+
+            throw $error;
+        }
 
         return true;
     }
 
     /** The queued half of undo(). */
-    public function runUndo(string $id, ?string $userId): void
+    public function runUndo(string $id, ?string $userId, bool $wait = false): bool
     {
-        $sweep = $this->store->find($id);
+        return $this->store->withWriteLock($id, function () use ($id, $userId): bool {
+            $sweep = $this->store->find($id);
 
-        if ($sweep === null || $sweep->status !== Status::Undoing) {
-            return;
-        }
+            if ($sweep === null || $sweep->status !== Status::Undoing) {
+                return true;
+            }
 
-        $user = $userId !== null ? Users::find($userId) : null;
+            $user = $userId !== null ? Users::find($userId) : null;
 
-        if ($userId !== null && $user === null) {
-            // Back to applied, so somebody else can undo it.
-            $sweep->status = Status::Applied;
-            $sweep->error = __('sweep::messages.error_undoer_gone');
-            $this->store->save($sweep);
+            if ($userId !== null && $user === null) {
+                // Leave the sweep available for another person to undo.
+                $sweep->status = $sweep->appliedAt === null ? Status::Failed : Status::Applied;
+                $sweep->error = __('sweep::messages.error_undoer_gone');
+                $this->store->save($sweep);
 
-            return;
-        }
+                return true;
+            }
 
-        try {
-            $this->applier->undo($id, $user);
-        } catch (Throwable $e) {
-            $this->fail($this->store->find($id) ?? $sweep, $e->getMessage());
+            try {
+                $this->applier->undo($id, $user);
+            } catch (Throwable $e) {
+                $this->fail($this->store->find($id) ?? $sweep, $e->getMessage());
 
-            throw $e;
-        }
+                throw $e;
+            }
+
+            return true;
+        }, $wait) === true;
     }
 
     /**
