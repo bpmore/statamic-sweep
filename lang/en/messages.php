@@ -19,7 +19,11 @@ return [
     'search_title' => 'Search and replace',
     'search_intro' => 'Find text across the site, preview every change, then apply the ones you want.',
 
-    'error_applier_gone' => 'The person who applied this sweep no longer has an account, so nothing was changed. Apply it again.',
+    'error_applier_gone' => 'The person applying this sweep no longer has an account. Check the sweep history for changes already made.',
+    'error_apply_interrupted' => 'Apply stopped before it finished. Undo is available for changes that were saved.',
+    'error_apply_unconfirmed' => 'Apply stopped during this write. The original text is still there.',
+    'error_undo_interrupted' => 'Undo stopped before it finished. Open the sweep to try again.',
+    'error_term_slug_taken' => 'A term already uses this slug. The term was left unchanged.',
     'error_undoer_gone' => 'The person who asked to undo this sweep no longer has an account, so nothing was put back. Undo it again.',
     'error_starter_gone' => 'The person who started this sweep no longer has an account, so it was not searched. Start a new sweep.',
 
@@ -45,6 +49,7 @@ return [
     'outcome_not_permitted' => 'Not yours to edit',
     'outcome_working_copy' => 'Has unpublished changes, so skipped',
     'outcome_failed' => 'Could not be saved',
+    'outcome_interrupted' => 'Sweep could not confirm whether this change was saved',
     'outcome_restored' => 'Put back',
     'outcome_partial' => 'Partly put back: some fields were edited since',
     'outcome_conflict' => 'Edited since the sweep, so not put back',
@@ -144,7 +149,7 @@ return [
     'next' => 'Next',
     'page_of' => 'Page :current of :total',
     'error_not_a_preview' => 'This sweep is no longer a preview, so it cannot be changed or applied.',
-    'error_not_undoable' => 'This sweep cannot be undone: it is not applied, or the undo period is over.',
+    'error_not_undoable' => 'Undo is unavailable while this sweep is working, when there are no changes to restore, or after the undo period.',
 
     'status_searching' => 'Searching',
     'status_previewed' => 'Previewed',

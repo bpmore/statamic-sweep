@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Bpmore\Sweep\Http\Presenters;
 
+use Bpmore\Sweep\Sweeps\Status;
 use Bpmore\Sweep\Sweeps\Sweep;
 use Bpmore\Sweep\Sweeps\Sweeps;
 use Bpmore\Sweep\Sweeps\SweepStore;
@@ -26,9 +27,13 @@ final class SweepPresenter
      */
     public function summary(Sweep $sweep): array
     {
+        $undoable = $this->sweeps->undoable($sweep);
+        $interrupted = $sweep->status === Status::Applying && $undoable;
+        $status = $interrupted ? Status::Failed : $sweep->status;
+
         return [
             'id' => $sweep->id,
-            'status' => $sweep->status->value,
+            'status' => $status->value,
             'working' => $sweep->status->isWorking(),
             'find' => $sweep->query->find,
             'replace' => $sweep->query->replace,
@@ -47,9 +52,9 @@ final class SweepPresenter
             'undo_tally' => $sweep->undoTally,
             'progress' => $sweep->progress,
             'items' => $sweep->items,
-            'error' => $sweep->error,
+            'error' => $interrupted ? __('sweep::messages.error_apply_interrupted') : $sweep->error,
             'pruned' => $sweep->pruned,
-            'undoable' => $this->sweeps->undoable($sweep),
+            'undoable' => $undoable,
             'url' => cp_route('sweep.sweeps.show', $sweep->id),
         ];
     }

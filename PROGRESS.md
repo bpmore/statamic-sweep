@@ -57,6 +57,7 @@ Each one changes a task below. Until it is answered, its task says **(waits on D
 ## Phase 6: Undo and history
 
 - [x] Undo: restore before values only where the current value still equals the after value; list the rest as conflicts. Byte-identical restore. Acceptance 5.
+- [x] Recover changes when Apply stops between a content save and its receipt. Sweep #7.
 - [x] Retention: undo available for 30 days (config), pruned on a schedule
 - [x] Status per sweep: previewed, applied, undone, partially undone
 

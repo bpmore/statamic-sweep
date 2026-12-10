@@ -70,6 +70,9 @@ php artisan queue:work
 ```
 
 The control panel shows each job's progress while it runs.
+Set the queue's retry time or visibility timeout above the apply job's
+3,600-second timeout. When the web app and queue workers run on different
+machines, they must use the same Sweep storage and support file locking.
 
 ### Run the scheduler
 

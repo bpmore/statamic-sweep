@@ -58,40 +58,49 @@ class SweepController extends CpController
             'selected' => ['required', 'boolean'],
         ]);
 
-        if ($sweep->status !== Status::Previewed) {
-            return $request->expectsJson()
-                ? response(['message' => __('sweep::messages.error_not_a_preview')], 409)
-                : back()->with('error', __('sweep::messages.error_not_a_preview'));
-        }
-
         $item = (int) $values['item'];
         $chunk = intdiv($item, SweepStore::CHUNK) + 1;
         $offset = $item % SweepStore::CHUNK;
         $selected = (bool) $values['selected'];
 
-        $store->updateChunk($sweep->id, $chunk, function (array $records) use ($offset, $values, $selected): array {
-            if (! isset($records[$offset])) {
+        $saved = $store->withWriteLock($sweep->id, function () use ($store, $sweep, $chunk, $offset, $values, $selected): bool {
+            $fresh = $store->find($sweep->id);
+            if ($fresh === null || $fresh->status !== Status::Previewed || $fresh->pruned) {
+                return false;
+            }
+
+            $store->updateChunk($sweep->id, $chunk, function (array $records) use ($offset, $values, $selected): array {
+                if (! isset($records[$offset])) {
+                    return $records;
+                }
+
+                if (isset($values['change'])) {
+                    $hit = &$records[$offset]['changes'][(int) $values['change']]['hits'][(int) $values['hit']];
+
+                    if (is_array($hit)) {
+                        $hit['selected'] = $selected;
+                    }
+                    unset($hit);
+
+                    // Choosing a match in an item left out brings the item back.
+                    if ($selected) {
+                        $records[$offset]['selected'] = true;
+                    }
+                } else {
+                    $records[$offset]['selected'] = $selected;
+                }
+
                 return $records;
-            }
+            });
 
-            if (isset($values['change'])) {
-                $hit = &$records[$offset]['changes'][(int) $values['change']]['hits'][(int) $values['hit']];
-
-                if (is_array($hit)) {
-                    $hit['selected'] = $selected;
-                }
-                unset($hit);
-
-                // Choosing a match in an item left out brings the item back.
-                if ($selected) {
-                    $records[$offset]['selected'] = true;
-                }
-            } else {
-                $records[$offset]['selected'] = $selected;
-            }
-
-            return $records;
+            return true;
         });
+
+        if (! $saved) {
+            return $request->expectsJson()
+                ? response(['message' => __('sweep::messages.error_not_a_preview')], 409)
+                : back()->with('error', __('sweep::messages.error_not_a_preview'));
+        }
 
         // The results page saves choices in the background, so it is not
         // sent a page it would only throw away.

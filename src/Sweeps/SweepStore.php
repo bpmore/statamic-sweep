@@ -9,6 +9,7 @@ use Bpmore\Sweep\Engine\Change;
 use Bpmore\Sweep\Engine\Hit;
 use Bpmore\Sweep\Engine\Result;
 use Bpmore\Sweep\Engine\SplitMatch;
+use Closure;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -217,6 +218,75 @@ final class SweepStore
         $this->writeChunk($id, $chunk, $change($this->readChunk($id, $chunk)));
     }
 
+    /** @return array<string, mixed>|null */
+    public function readApplyRecord(string $id, int $chunk, int $index): ?array
+    {
+        $file = $this->chunkFile($id, $chunk).'.apply-'.$index.'.yaml';
+
+        return $this->files->exists($file) ? (array) Yaml::parseFile($file) : null;
+    }
+
+    /** @param array<string, mixed> $record */
+    public function writeApplyRecord(string $id, int $chunk, int $index, array $record): void
+    {
+        $this->write($this->chunkFile($id, $chunk).'.apply-'.$index.'.yaml', $record);
+    }
+
+    public function hasApplyRecords(string $id): bool
+    {
+        return self::validId($id) && $this->files->glob($this->path.'/'.$id.'/items-*.yaml.apply-*.yaml') !== [];
+    }
+
+    public function clearApplyRecords(string $id, int $chunk): void
+    {
+        $this->files->delete($this->files->glob($this->chunkFile($id, $chunk).'.apply-*.yaml'));
+    }
+
+    /**
+     * A process lock beside the sweep history. The OS releases it if a
+     * worker dies. Keep the file in place so every process locks the same file.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $operation
+     * @return T|null
+     */
+    public function withWriteLock(string $id, Closure $operation, bool $wait = false): mixed
+    {
+        if (! self::validId($id)) {
+            return null;
+        }
+
+        $file = @fopen($this->path.'/'.$id.'.lock', 'c');
+        if ($file === false) {
+            throw new RuntimeException('Could not open the Sweep write lock. Check that the storage directory is writable.');
+        }
+
+        try {
+            return flock($file, $wait ? LOCK_EX : LOCK_EX | LOCK_NB) ? $operation() : null;
+        } finally {
+            fclose($file);
+        }
+    }
+
+    public function isWriteLocked(string $id): bool
+    {
+        if (! self::validId($id) || ! is_file($lock = $this->path.'/'.$id.'.lock')) {
+            return false;
+        }
+
+        $file = @fopen($lock, 'r');
+        if ($file === false) {
+            return true;
+        }
+
+        try {
+            return ! flock($file, LOCK_SH | LOCK_NB);
+        } finally {
+            fclose($file);
+        }
+    }
+
     /** Removes a sweep's items and keeps the sweep itself, for the history. */
     public function deleteItems(string $id): void
     {
@@ -265,12 +335,16 @@ final class SweepStore
         $this->files->ensureDirectoryExists(dirname($file));
 
         $temporary = $file.'.'.Str::random(8).'.tmp';
-        $this->files->put($temporary, Yaml::dump($data, self::EXPAND, 2));
+        $contents = Yaml::dump($data, self::EXPAND, 2);
 
-        if (! @rename($temporary, $file)) {
-            $this->files->delete($temporary);
+        try {
+            if ($this->files->put($temporary, $contents) === strlen($contents) && @rename($temporary, $file)) {
+                return;
+            }
 
             throw new RuntimeException("Could not save {$file}. Check that the directory is writable.");
+        } finally {
+            $this->files->delete($temporary);
         }
     }
 }
