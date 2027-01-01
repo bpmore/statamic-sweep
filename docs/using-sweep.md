@@ -113,7 +113,13 @@ and results appear as they are found.
 ## Applying
 
 Press **Apply changes**, then **Yes, apply**. You need the **Apply sweeps**
-permission.
+permission. Sweep waits for your last choices to finish saving before it
+changes any content. You can keep ticking boxes while choices save, but
+once you confirm, the choices are locked.
+
+If a choice cannot be saved, Sweep stops. Press **Reload preview** to see
+the saved choices. Check the matches and items you left out before you
+apply again.
 
 Sweep checks each item again just before changing it. It skips, and tells
 you, any item that:

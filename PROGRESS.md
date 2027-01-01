@@ -76,8 +76,17 @@ Each one changes a task below. Until it is answered, its task says **(waits on D
 - [x] README, editor docs in `docs/`, CHANGELOG, `docs/marketplace.md`, the em dash grep
 - [ ] Install on `greenhouse` with the other bpmore addons: no shared route names, permission handles, nav sections or JS globals. **Clash check done (none); the install itself waits on the GitHub repo**, see Notes.
 
+## Preview fixes
+
+- [x] [#6](https://github.com/bpmore/statamic-sweep/issues/6) Save choices in order and wait for them before applying. Stop on a failed save.
+
 ## Notes
 <!-- Record surprises, decisions and blockers here. If a task is wrong or blocked, write why and stop. -->
+
+### 2026-12-31: Preview choices and Apply
+
+- A single checkbox rewrites a chunk of up to 100 items. Two requests could read the same old chunk, even for different entries. Selection now shares the Apply lock and checks the preview again after acquiring it.
+- Run `npm run build`, `npx playwright install chromium` and `npm test` to test the shipped preview with a delayed save. The browser tests use stand-ins for Statamic controls and requests. A separate check on Statamic 6.45.0 confirmed that three rapid choices changed only the two selected matches and that Undo restored all three sample titles.
 
 ### 2026-10-26: Scaffold
 - Layout follows `bpmore/statamic-lifecycle`: Pest on `AddonTestCase` with `PreventsSavingStacheItemsToDisk`, Pint (laravel preset), Vite via `@statamic/cms/vite-plugin`, built bundle committed under `resources/dist/build`.
