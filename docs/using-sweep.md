@@ -113,7 +113,13 @@ and results appear as they are found.
 ## Applying
 
 Press **Apply changes**, then **Yes, apply**. You need the **Apply sweeps**
-permission.
+permission. Sweep waits for your last choices to finish saving before it
+changes any content. You can keep ticking boxes while choices save, but
+once you confirm, the choices are locked.
+
+If a choice cannot be saved, Sweep stops. Press **Reload preview** to see
+the saved choices. Check the matches and items you left out before you
+apply again.
 
 Sweep checks each item again just before changing it. It skips, and tells
 you, any item that:
@@ -141,11 +147,15 @@ and listed as **Edited since the sweep, so not put back**, because putting the
 old text back would throw their work away. When that happens, the sweep is
 marked **Partly undone**.
 
-If Apply stops partway through, open the sweep in **Sweep history**. Once
-the worker stops, **Undo sweep** can restore changes it saved before it
-stopped. A restarted worker can finish the remaining work without saving
-the same change again. Sweep leaves a field alone when it cannot confirm
-what was written, and shows those fields as conflicts.
+If Apply stops partway through, open the sweep in **Sweep history**. Check
+each item to see which saves finished. Sweep flags any save it could not
+confirm. Choose **Undo sweep** to restore changes that reached the site.
+Sweep checks the flagged items too. If someone edited a field since the
+save, Sweep leaves their edit alone and reports a conflict.
+
+If the worker restarts first, it can finish the remaining work without
+saving the same change again. Reopen the sweep to see the latest results.
+
 If Undo itself stops, a field that already went back may appear as a
 conflict when you try again. Check its current value before editing it.
 

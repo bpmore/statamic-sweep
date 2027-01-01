@@ -223,7 +223,19 @@ final class SweepStore
     {
         $file = $this->chunkFile($id, $chunk).'.apply-'.$index.'.yaml';
 
-        return $this->files->exists($file) ? (array) Yaml::parseFile($file) : null;
+        // A restarted worker can clear a receipt while the control panel
+        // is loading. Read it once and distinguish a missing file from an
+        // unreadable one, which must never be treated as a new write.
+        $contents = @file_get_contents($file);
+        if ($contents === false) {
+            if ($this->files->exists($file)) {
+                throw new RuntimeException("Could not read {$file}.");
+            }
+
+            return null;
+        }
+
+        return (array) Yaml::parse($contents);
     }
 
     /** @param array<string, mixed> $record */

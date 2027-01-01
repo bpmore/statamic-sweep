@@ -16,6 +16,7 @@ use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Queue;
+use Inertia\Testing\AssertableInertia;
 use Statamic\Events\EntrySaved;
 use Statamic\Facades\Blueprint;
 use Statamic\Facades\Collection;
@@ -69,19 +70,18 @@ function sweepOutcomes(Sweep $sweep): array
     return collect(iterator_to_array(app(SweepStore::class)->records($sweep)))->pluck('outcome', 'reference')->all();
 }
 
-function stopApplyBookkeeping(string $directory, Closure $afterWrite): Filesystem
+function stopApplyBookkeeping(string $directory, Closure $afterWrite, int $chunk = 1): void
 {
-    $files = new class($afterWrite) extends Filesystem
+    $files = new class($afterWrite, $chunk) extends Filesystem
     {
         public bool $armed = true;
 
-        public function __construct(private readonly Closure $afterWrite) {}
+        public function __construct(private readonly Closure $afterWrite, private readonly int $chunk) {}
 
         public function put($path, $contents, $lock = false)
         {
-            // Fail the first item record write after this content save, whether
-            // it is the journal receipt or the final chunk on the old code.
-            if ($this->armed && str_contains(basename($path), 'items-0001.yaml') && ($this->afterWrite)()) {
+            // Stop the first matching write, then allow recovery to proceed.
+            if ($this->armed && str_starts_with(basename($path), sprintf('items-%04d.yaml', $this->chunk)) && ($this->afterWrite)()) {
                 $this->armed = false;
 
                 return false;
@@ -92,8 +92,6 @@ function stopApplyBookkeeping(string $directory, Closure $afterWrite): Filesyste
     };
 
     app()->instance(SweepStore::class, new SweepStore($directory, $files));
-
-    return $files;
 }
 
 it('undoes only the content saved before apply stopped halfway through a chunk', function () {
@@ -116,14 +114,48 @@ it('undoes only the content saved before apply stopped halfway through a chunk',
         ->and(Entry::find('p3')->get('title'))->toBe('Acme p3')
         ->and(Entry::find('p4')->get('title'))->toBe('Acme p4');
 
+    // The chunk is still the preview. Only the first save has a receipt.
+    $this->actingAs($this->admin)->get(cp_route('sweep.sweeps.show', $preview->id))
+        ->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('sweep.status', 'failed')
+            ->where('sweep.working', false)
+            ->where('mayUndo', true)
+            ->where('sweep.undoable', true)
+            ->where('items.data.0.outcome', Applier::APPLIED)
+            ->where('items.data.1.outcome', Applier::INTERRUPTED)
+            ->where('items.data.2.outcome', null));
+
     expect($sweeps->undo($failed, null, now: true))->toBeTrue();
     $finished = $store->find($preview->id);
 
     expect($finished->status)->toBe(Status::Undone)
+        ->and($store->hasApplyRecords($preview->id))->toBeFalse()
         ->and($finished->undoTally[Applier::RESTORED])->toBe(2);
     foreach (['p1', 'p2', 'p3', 'p4'] as $id) {
         expect(Entry::find($id)->get('title'))->toBe("Acme {$id}");
     }
+});
+
+it('offers undo for a finished chunk when the next chunk cannot start', function () {
+    for ($i = 0; $i <= SweepStore::CHUNK; $i++) {
+        makePage(sprintf('page-%03d', $i), ['title' => "Acme {$i}"]);
+    }
+    $preview = previewSweep();
+    stopApplyBookkeeping($this->sweepPath, fn () => true, chunk: 2);
+    $sweeps = app(Sweeps::class);
+    $store = app(SweepStore::class);
+
+    expect(fn () => $sweeps->apply($preview, null, now: true))->toThrow(RuntimeException::class, 'Could not save');
+    $failed = $store->find($preview->id);
+    expect($failed->status)->toBe(Status::Failed)
+        ->and($store->hasApplyRecords($preview->id))->toBeFalse()
+        ->and($failed->applyTally[Applier::APPLIED])->toBe(SweepStore::CHUNK)
+        ->and(Entry::find('page-000')->get('title'))->toBe('Apex 0')
+        ->and(Entry::find('page-100')->get('title'))->toBe('Acme 100')
+        ->and($sweeps->undoable($failed))->toBeTrue()
+        ->and($sweeps->undo($failed, null, now: true))->toBeTrue()
+        ->and($store->find($preview->id)->undoTally[Applier::RESTORED])->toBe(SweepStore::CHUNK)
+        ->and(Entry::find('page-000')->get('title'))->toBe('Acme 0');
 });
 
 it('reconciles a stopped worker without saving the same entry again', function () {
@@ -154,6 +186,12 @@ it('reconciles a stopped worker without saving the same entry again', function (
             ->and($sweeps->runApply($stopped->id, null))->toBeFalse();
     });
 
+    $this->actingAs($this->admin)->get(cp_route('sweep.sweeps.show', $preview->id))
+        ->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('sweep.status', 'failed')
+            ->where('sweep.working', false)
+            ->where('sweep.undoable', true));
+
     (new ApplySweep($preview->id, null))->handle($sweeps);
     $finished = $store->find($preview->id);
 
@@ -164,6 +202,26 @@ it('reconciles a stopped worker without saving the same entry again', function (
     foreach (['p1', 'p2', 'p3'] as $id) {
         expect(Entry::find($id)->get('title'))->toBe("Acme {$id}");
     }
+});
+
+it('keeps preview choices and restores a long field after a late request and an interrupted save', function () {
+    $original = 'Acme '.str_repeat('word ', 1000).'Acme';
+    makePage('p1', ['title' => $original]);
+    makePage('p2', ['title' => 'Acme two']);
+    $preview = previewSweep('Acme', 'Acme plus');
+    stopApplyBookkeeping($this->sweepPath, fn () => str_starts_with(Entry::find('p1')->get('title'), 'Acme plus'));
+    $sweeps = app(Sweeps::class);
+    $store = app(SweepStore::class);
+
+    expect($sweeps->select($preview, 0, false, 0, 1))->toBeTrue()
+        ->and($sweeps->select($preview, 1, false, null, null))->toBeTrue();
+    expect(fn () => $sweeps->apply($preview, null, now: true))->toThrow(RuntimeException::class, 'Could not save');
+
+    expect($sweeps->select($preview, 0, true, 0, 1))->toBeFalse()
+        ->and(Entry::find('p1')->get('title'))->toBe('Acme plus '.substr($original, 5))
+        ->and($sweeps->undo($store->find($preview->id), null, now: true))->toBeTrue()
+        ->and(Entry::find('p1')->get('title'))->toBe($original)
+        ->and(Entry::find('p2')->get('title'))->toBe('Acme two');
 });
 
 it('finds a renamed term to undo after apply stops before recording the save', function () {

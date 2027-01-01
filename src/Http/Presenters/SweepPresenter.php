@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Bpmore\Sweep\Http\Presenters;
 
+use Bpmore\Sweep\Sweeps\Applier;
 use Bpmore\Sweep\Sweeps\Status;
 use Bpmore\Sweep\Sweeps\Sweep;
 use Bpmore\Sweep\Sweeps\Sweeps;
@@ -34,7 +35,7 @@ final class SweepPresenter
         return [
             'id' => $sweep->id,
             'status' => $status->value,
-            'working' => $sweep->status->isWorking(),
+            'working' => $status->isWorking(),
             'find' => $sweep->query->find,
             'replace' => $sweep->query->replace,
             'mode' => $sweep->query->mode->value,
@@ -72,8 +73,20 @@ final class SweepPresenter
         $chunk = intdiv($first, SweepStore::CHUNK) + 1;
         $records = array_slice($this->store->readChunk($sweep->id, $chunk), $first % SweepStore::CHUNK, self::PER_PAGE, true);
 
+        // When Apply stops mid-chunk, only the individual receipts show
+        // which saves finished. Leave unconfirmed writes for Undo to check.
+        $stopped = $sweep->status === Status::Failed
+            || ($sweep->status === Status::Applying && $this->sweeps->undoable($sweep));
         $data = [];
         foreach ($records as $offset => $record) {
+            if ($stopped && ($record['outcome'] ?? null) === null) {
+                $journal = $this->store->readApplyRecord($sweep->id, $chunk, $offset);
+                if ($journal !== null) {
+                    $record['outcome'] = $journal['outcome'] ?? Applier::INTERRUPTED;
+                    $record['outcome_message'] = $journal['outcome_message'] ?? null;
+                }
+            }
+
             $data[] = $this->item(($chunk - 1) * SweepStore::CHUNK + $offset, $record);
         }
 

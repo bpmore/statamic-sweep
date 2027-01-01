@@ -14,6 +14,7 @@ use Bpmore\Sweep\Jobs\ApplySweep;
 use Bpmore\Sweep\Jobs\SearchSweep;
 use Bpmore\Sweep\Jobs\UndoSweep;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Sleep;
 use Statamic\Contracts\Auth\User;
 use Statamic\Facades\User as Users;
 use Throwable;
@@ -118,6 +119,60 @@ final class Sweeps
         $sweep->status = Status::Previewed;
         $sweep->progress = ['phase' => 'search', 'done' => $tally->searched + $tally->skippedForPermission];
         $this->store->save($sweep);
+    }
+
+    /**
+     * Selection and Apply share a lock. Renaming the YAML file protects a
+     * reader from a partial write, but two writers can still read the same
+     * old chunk and each replace the other writer's choices.
+     */
+    public function select(Sweep $sweep, int $item, bool $selected, ?int $change, ?int $hit): bool
+    {
+        if ($sweep->status !== Status::Previewed) {
+            return false;
+        }
+
+        $save = function () use ($sweep, $item, $selected, $change, $hit): bool {
+            $fresh = $this->store->find($sweep->id);
+            if ($fresh === null || $fresh->pruned || $fresh->status !== Status::Previewed || $item >= $fresh->items) {
+                return false;
+            }
+
+            $chunk = intdiv($item, SweepStore::CHUNK) + 1;
+            $offset = $item % SweepStore::CHUNK;
+            $records = $this->store->readChunk($sweep->id, $chunk);
+            if (! isset($records[$offset])) {
+                return false;
+            }
+
+            if ($change === null) {
+                $records[$offset]['selected'] = $selected;
+            } else {
+                if (! isset($records[$offset]['changes'][$change]['hits'][$hit])) {
+                    return false;
+                }
+
+                $records[$offset]['changes'][$change]['hits'][$hit]['selected'] = $selected;
+                // Choosing a match in an item left out brings the item back.
+                if ($selected) {
+                    $records[$offset]['selected'] = true;
+                }
+            }
+
+            $this->store->writeChunk($sweep->id, $chunk, $records);
+
+            return true;
+        };
+
+        // Wait up to three seconds for another choice. Only a busy lock
+        // returns null. A stale preview or missing hit must fail immediately.
+        $saved = $this->store->withWriteLock($sweep->id, $save);
+        for ($retry = 0; $saved === null && $retry < 30; $retry++) {
+            Sleep::for(100)->milliseconds();
+            $saved = $this->store->withWriteLock($sweep->id, $save);
+        }
+
+        return $saved === true;
     }
 
     /**

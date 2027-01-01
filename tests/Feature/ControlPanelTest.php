@@ -3,9 +3,12 @@
 declare(strict_types=1);
 
 use Bpmore\Sweep\Auth\Permissions;
+use Bpmore\Sweep\Jobs\ApplySweep;
 use Bpmore\Sweep\Sweeps\Status;
 use Bpmore\Sweep\Sweeps\SweepStore;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Sleep;
 use Inertia\Testing\AssertableInertia;
 use Statamic\Facades\Blueprint;
 use Statamic\Facades\Collection;
@@ -247,4 +250,69 @@ it('saves a choice in the background without sending a page back', function () {
 
     $this->post(cp_route('sweep.sweeps.apply', $sweep->id));
     $this->patchJson(cp_route('sweep.sweeps.select', $sweep->id), ['item' => 1, 'selected' => true])->assertStatus(409);
+});
+
+it('keeps both choices when a second request reaches the same chunk during a save', function () {
+    $this->actingAs(($this->person)('sam', [Permissions::USE, Permissions::APPLY]));
+    startSweep();
+    $store = app(SweepStore::class);
+    $sweep = $store->all()[0];
+
+    // Complete the first writer exactly when the second has to wait for it.
+    $first = fopen($this->sweepPath.'/'.$sweep->id.'.lock', 'c');
+    expect(flock($first, LOCK_EX | LOCK_NB))->toBeTrue();
+    Sleep::fake();
+    Sleep::whenFakingSleep(function () use ($store, $sweep, $first) {
+        $records = $store->readChunk($sweep->id, 1);
+        $records[0]['changes'][0]['hits'][1]['selected'] = false;
+        $store->writeChunk($sweep->id, 1, $records);
+        flock($first, LOCK_UN);
+    });
+
+    try {
+        $this->patchJson(cp_route('sweep.sweeps.select', $sweep->id), ['item' => 1, 'selected' => false])->assertNoContent();
+    } finally {
+        Sleep::fake(false);
+        fclose($first);
+    }
+
+    $this->post(cp_route('sweep.sweeps.apply', $sweep->id))->assertRedirect();
+    expect(Entry::find('b1')->get('title'))->toBe('Apex Acme')
+        ->and(Entry::find('b2')->get('title'))->toBe('Acme');
+});
+
+it('refuses Apply and a timed out choice while another writer holds the preview', function () {
+    $this->actingAs(($this->person)('sam', [Permissions::USE, Permissions::APPLY]));
+    startSweep();
+    $store = app(SweepStore::class);
+    $sweep = $store->all()[0];
+    $before = $store->readChunk($sweep->id, 1);
+    Queue::fake([ApplySweep::class]);
+    Sleep::fake();
+
+    try {
+        $store->withWriteLock($sweep->id, function () use ($sweep) {
+            $this->post(cp_route('sweep.sweeps.apply', $sweep->id))->assertSessionHas('error');
+            $this->patchJson(cp_route('sweep.sweeps.select', $sweep->id), ['item' => 1, 'selected' => false])->assertStatus(409);
+        });
+    } finally {
+        Sleep::fake(false);
+    }
+
+    Queue::assertNotPushed(ApplySweep::class);
+    expect($store->find($sweep->id)->status)->toBe(Status::Previewed)
+        ->and($store->readChunk($sweep->id, 1))->toBe($before);
+});
+
+it('refuses a missing match without selecting its item or creating a hit', function () {
+    $this->actingAs(($this->person)('sam', [Permissions::USE, Permissions::APPLY]));
+    startSweep();
+    $store = app(SweepStore::class);
+    $sweep = $store->all()[0];
+    $url = cp_route('sweep.sweeps.select', $sweep->id);
+    $this->patchJson($url, ['item' => 0, 'selected' => false])->assertNoContent();
+    $before = $store->readChunk($sweep->id, 1);
+
+    $this->patchJson($url, ['item' => 0, 'change' => 0, 'hit' => 99, 'selected' => true])->assertStatus(409);
+    expect($store->readChunk($sweep->id, 1))->toBe($before);
 });
