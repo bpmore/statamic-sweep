@@ -5,7 +5,9 @@ declare(strict_types=1);
 use Bpmore\Sweep\Auth\Permissions;
 use Bpmore\Sweep\Sweeps\Status;
 use Bpmore\Sweep\Sweeps\SweepStore;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Sleep;
 use Inertia\Testing\AssertableInertia;
 use Statamic\Facades\Blueprint;
 use Statamic\Facades\Collection;
@@ -247,4 +249,46 @@ it('saves a choice in the background without sending a page back', function () {
 
     $this->post(cp_route('sweep.sweeps.apply', $sweep->id));
     $this->patchJson(cp_route('sweep.sweeps.select', $sweep->id), ['item' => 1, 'selected' => true])->assertStatus(409);
+});
+
+it('keeps both choices when a second request reaches the same chunk during a save', function () {
+    $this->actingAs(($this->person)('sam', [Permissions::USE, Permissions::APPLY]));
+    startSweep();
+    $store = app(SweepStore::class);
+    $sweep = $store->all()[0];
+
+    // Complete the first writer exactly when the second has to wait for it.
+    $first = Cache::lock('sweep-'.$sweep->id, 10);
+    expect($first->get())->toBeTrue();
+    Sleep::fake();
+    Sleep::whenFakingSleep(function () use ($store, $sweep, $first) {
+        $records = $store->readChunk($sweep->id, 1);
+        $records[0]['changes'][0]['hits'][1]['selected'] = false;
+        $store->writeChunk($sweep->id, 1, $records);
+        $first->release();
+    });
+
+    try {
+        $this->patchJson(cp_route('sweep.sweeps.select', $sweep->id), ['item' => 1, 'selected' => false])->assertNoContent();
+    } finally {
+        Sleep::fake(false);
+        $first->release();
+    }
+
+    $this->post(cp_route('sweep.sweeps.apply', $sweep->id))->assertRedirect();
+    expect(Entry::find('b1')->get('title'))->toBe('Apex Acme')
+        ->and(Entry::find('b2')->get('title'))->toBe('Acme');
+});
+
+it('refuses a missing match without selecting its item or creating a hit', function () {
+    $this->actingAs(($this->person)('sam', [Permissions::USE, Permissions::APPLY]));
+    startSweep();
+    $store = app(SweepStore::class);
+    $sweep = $store->all()[0];
+    $url = cp_route('sweep.sweeps.select', $sweep->id);
+    $this->patchJson($url, ['item' => 0, 'selected' => false])->assertNoContent();
+    $before = $store->readChunk($sweep->id, 1);
+
+    $this->patchJson($url, ['item' => 0, 'change' => 0, 'hit' => 99, 'selected' => true])->assertStatus(409);
+    expect($store->readChunk($sweep->id, 1))->toBe($before);
 });

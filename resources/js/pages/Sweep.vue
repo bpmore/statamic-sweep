@@ -1,5 +1,5 @@
 <script setup>
-import { computed, getCurrentInstance, nextTick, ref, watch } from 'vue';
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Head, router, usePoll } from '@statamic/cms/inertia';
 import { Alert, Badge, Button, Card, Checkbox, Header, Heading, Panel, PanelHeader, Text } from '@statamic/cms/ui';
 
@@ -83,7 +83,16 @@ const items = ref(props.items);
 watch(() => props.items, (fresh) => (items.value = fresh));
 const saveError = ref(null);
 
+const pending = ref(0);
+const submitting = ref(false);
+const locked = computed(() => submitting.value || !!saveError.value);
+let saves = Promise.resolve();
+let left = false;
+onBeforeUnmount(() => { left = true; });
+
 function select(payload) {
+    if (locked.value || !editable.value) return;
+
     const item = items.value.data.find((i) => i.index === payload.item);
     if (payload.change === undefined) {
         item.selected = payload.selected;
@@ -92,20 +101,52 @@ function select(payload) {
         if (payload.selected) item.selected = true;
     }
 
-    saveError.value = null;
-    http.patch(props.urls.select, payload).catch(() => {
+    // A save rewrites a whole chunk. Even choices on different entries
+    // can overwrite each other if their requests run at the same time.
+    const url = props.urls.select;
+    pending.value++;
+    saves = saves.then(async () => {
+        if (saveError.value) return;
+        const response = await http.patch(url, payload);
+        // A redirect to sign-in can also look like a successful request.
+        if (response.status !== 204) throw new Error('Unexpected selection response');
+    }).catch(() => {
         saveError.value = t('sweep::messages.error_selection_not_saved');
-        router.reload({ only: ['items'] });
+        confirming.value = null;
+        if (!left) focusOn('reload');
+    }).finally(() => {
+        pending.value--;
     });
 }
 
-function go(page) {
-    router.get(window.location.pathname, { page }, { preserveState: true, preserveScroll: false, only: ['items'] });
+function reloadPreview() {
+    window.location.reload();
 }
 
-function act(which) {
+function finish() {
+    submitting.value = false;
+}
+
+function go(page) {
+    if (locked.value || pending.value) return;
+    submitting.value = true;
+    router.get(window.location.pathname, { page }, { preserveState: true, preserveScroll: false, only: ['items'], onFinish: finish });
+}
+
+async function act(which) {
+    if (locked.value) return;
+    submitting.value = true;
+    if (which === 'apply') {
+        // Freeze the displayed choices first so no new save can slip in
+        // while this confirmation waits for the last one.
+        await saves;
+        if (left || saveError.value || !editable.value) {
+            finish();
+            return;
+        }
+    }
     confirming.value = null;
-    router.post(props.urls[which], {}, { preserveScroll: true });
+    router.post(props.urls[which], {}, { preserveScroll: true, onFinish: finish });
 }
 
 // Opening a confirmation replaces the button that opened it, so focus goes
@@ -176,7 +217,7 @@ const badge = (status) => ({
             </dl>
 
             <div aria-live="polite" role="status">
-                <Text>{{ statusText }}</Text>
+                <Text>{{ pending && !saveError ? __('sweep::messages.saving_selection') : statusText }}</Text>
             </div>
 
             <div v-if="working">
@@ -197,13 +238,18 @@ const badge = (status) => ({
             <Alert v-if="sweep.pruned" type="info" :text="__('sweep::messages.pruned_notice')" />
             <Alert v-for="failure in sweep.tally.failures" :key="failure.reference" type="warning" :text="__('sweep::messages.cli_item_failed', { title: failure.title, message: failure.message })" />
 
+            <div v-if="saveError" role="alert">
+                <Alert type="error" :text="saveError" />
+                <Button data-sweep-focus="reload" :text="__('sweep::messages.reload_preview')" @click="reloadPreview" />
+            </div>
+
             <div class="flex flex-wrap items-center gap-3">
                 <template v-if="mayApply && sweep.status === 'previewed' && sweep.items > 0">
-                    <Button v-if="confirming !== 'apply'" data-sweep-focus="open-apply" variant="primary" :text="__('sweep::messages.apply_button')" @click="ask('apply')" />
+                    <Button v-if="confirming !== 'apply'" data-sweep-focus="open-apply" :disabled="locked" variant="primary" :text="__('sweep::messages.apply_button')" @click="ask('apply')" />
                     <template v-else>
                         <Text>{{ __('sweep::messages.apply_confirm', { items: itemCount(sweep.tally.matched_items) }) }}</Text>
-                        <Button data-sweep-focus="confirm-apply" variant="primary" :text="__('sweep::messages.apply_confirm_button')" @click="act('apply')" />
-                        <Button variant="ghost" :text="__('sweep::messages.cancel')" @click="cancel('apply')" />
+                        <Button data-sweep-focus="confirm-apply" :disabled="locked" variant="primary" :text="__('sweep::messages.apply_confirm_button')" @click="act('apply')" />
+                        <Button variant="ghost" :disabled="locked" :text="__('sweep::messages.cancel')" @click="cancel('apply')" />
                     </template>
                 </template>
                 <template v-if="mayUndo && sweep.undoable">
@@ -220,8 +266,6 @@ const badge = (status) => ({
 
     <section class="mt-6" :aria-label="__('sweep::messages.results')">
         <Heading level="2" class="mb-3">{{ __('sweep::messages.results') }}</Heading>
-
-        <Alert v-if="saveError" type="error" :text="saveError" />
 
         <Text v-if="items.total === 0 && !working">{{ __('sweep::messages.no_results') }}</Text>
 
@@ -242,6 +286,7 @@ const badge = (status) => ({
                 <div v-if="editable && item.changes.length" class="mt-3">
                     <Checkbox
                         :label="__('sweep::messages.include_item')"
+                        :disabled="locked"
                         :model-value="item.selected"
                         @update:model-value="(on) => select({ item: item.index, selected: on })"
                     />
@@ -257,6 +302,7 @@ const badge = (status) => ({
                             <div v-if="editable">
                                 <Checkbox
                                     solo
+                                    :disabled="locked"
                                     :label="__('sweep::messages.include_match', { n: h + 1, text: hit.text })"
                                     :model-value="item.selected && hit.selected"
                                     @update:model-value="(on) => select({ item: item.index, change: c, hit: h, selected: on })"
@@ -285,9 +331,9 @@ const badge = (status) => ({
         </Card>
 
         <nav v-if="items.pages > 1" class="mt-4 flex items-center gap-3" :aria-label="__('sweep::messages.pages')">
-            <Button variant="ghost" :disabled="items.page <= 1" :text="__('sweep::messages.previous')" @click="go(items.page - 1)" />
+            <Button variant="ghost" :disabled="locked || pending > 0 || items.page <= 1" :text="__('sweep::messages.previous')" @click="go(items.page - 1)" />
             <Text>{{ __('sweep::messages.page_of', { current: items.page, total: items.pages }) }}</Text>
-            <Button variant="ghost" :disabled="items.page >= items.pages" :text="__('sweep::messages.next')" @click="go(items.page + 1)" />
+            <Button variant="ghost" :disabled="locked || pending > 0 || items.page >= items.pages" :text="__('sweep::messages.next')" @click="go(items.page + 1)" />
         </nav>
     </section>
 </template>

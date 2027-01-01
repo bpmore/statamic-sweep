@@ -13,6 +13,8 @@ use Bpmore\Sweep\Engine\Result;
 use Bpmore\Sweep\Jobs\ApplySweep;
 use Bpmore\Sweep\Jobs\SearchSweep;
 use Bpmore\Sweep\Jobs\UndoSweep;
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Statamic\Contracts\Auth\User;
@@ -121,6 +123,60 @@ final class Sweeps
         $this->store->save($sweep);
     }
 
+    private function writeLock(Sweep $sweep): Lock
+    {
+        return Cache::lock('sweep-'.$sweep->id, 10);
+    }
+
+    /**
+     * Selection and Apply share a lock. Renaming the YAML file protects a
+     * reader from a partial write, but two writers can still read the same
+     * old chunk and each replace the other writer's choices.
+     */
+    public function select(Sweep $sweep, int $item, bool $selected, ?int $change, ?int $hit): bool
+    {
+        $lock = $this->writeLock($sweep);
+        try {
+            $lock->block(3);
+        } catch (LockTimeoutException) {
+            return false;
+        }
+
+        try {
+            $fresh = $this->store->find($sweep->id);
+            if ($fresh === null || $fresh->pruned || $fresh->status !== Status::Previewed || $item >= $fresh->items) {
+                return false;
+            }
+
+            $chunk = intdiv($item, SweepStore::CHUNK) + 1;
+            $offset = $item % SweepStore::CHUNK;
+            $records = $this->store->readChunk($sweep->id, $chunk);
+            if (! isset($records[$offset])) {
+                return false;
+            }
+
+            if ($change === null) {
+                $records[$offset]['selected'] = $selected;
+            } else {
+                if (! isset($records[$offset]['changes'][$change]['hits'][$hit])) {
+                    return false;
+                }
+
+                $records[$offset]['changes'][$change]['hits'][$hit]['selected'] = $selected;
+                // Choosing a match in an item left out brings the item back.
+                if ($selected) {
+                    $records[$offset]['selected'] = true;
+                }
+            }
+
+            $this->store->writeChunk($sweep->id, $chunk, $records);
+
+            return true;
+        } finally {
+            $lock->release();
+        }
+    }
+
     /**
      * Queues a previewed sweep to be applied, as this person. Returns false,
      * changing nothing, when the sweep is not a preview waiting to be
@@ -131,7 +187,7 @@ final class Sweeps
     {
         // Two people pressing Apply at once: the lock lets one through, and
         // the other then finds the sweep already applying.
-        $fresh = Cache::lock('sweep-'.$sweep->id, 10)->get(function () use ($sweep): ?Sweep {
+        $fresh = $this->writeLock($sweep)->get(function () use ($sweep): ?Sweep {
             $fresh = $this->store->find($sweep->id);
 
             if ($fresh === null || $fresh->status !== Status::Previewed) {
@@ -230,7 +286,7 @@ final class Sweeps
      */
     public function undo(Sweep $sweep, ?User $user, bool $now = false): bool
     {
-        $fresh = Cache::lock('sweep-'.$sweep->id, 10)->get(function () use ($sweep): ?Sweep {
+        $fresh = $this->writeLock($sweep)->get(function () use ($sweep): ?Sweep {
             $fresh = $this->store->find($sweep->id);
 
             if ($fresh === null || ! $this->undoable($fresh)) {

@@ -4,6 +4,12 @@ What changed in each release, and what you have to do about it.
 
 Versions are `MAJOR.MINOR.PATCH`.
 
+## Unreleased
+
+- Apply waits for your preview choices to finish saving. Rapid changes
+  are saved in order. If a save fails, Sweep stops and offers to reload
+  the preview so you can check your choices before trying again.
+
 ## 1.0.1 - 2026-10-27
 
 Wording fixes. Nothing to do when updating.
