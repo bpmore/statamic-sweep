@@ -9,6 +9,9 @@ Versions are `MAJOR.MINOR.PATCH`.
 - Apply waits for your preview choices to finish saving. Rapid changes
   are saved in order. If a save fails, Sweep stops and offers to reload
   the preview so you can check your choices before trying again.
+- If Apply stops halfway through, open the sweep in history to see which
+  saves finished. Undo can restore saved changes. A restarted worker can
+  finish the batch without repeating those changes.
 
 ## 1.0.1 - 2026-10-27
 

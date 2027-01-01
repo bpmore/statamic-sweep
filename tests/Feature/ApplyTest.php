@@ -2,21 +2,27 @@
 
 declare(strict_types=1);
 
+use Bpmore\Sweep\Content\Fingerprint;
 use Bpmore\Sweep\Content\Scope;
 use Bpmore\Sweep\Engine\Mode;
 use Bpmore\Sweep\Engine\Query;
+use Bpmore\Sweep\Jobs\ApplySweep;
 use Bpmore\Sweep\Sweeps\Applier;
 use Bpmore\Sweep\Sweeps\Status;
 use Bpmore\Sweep\Sweeps\Sweep;
 use Bpmore\Sweep\Sweeps\Sweeps;
 use Bpmore\Sweep\Sweeps\SweepStore;
+use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Queue;
+use Inertia\Testing\AssertableInertia;
 use Statamic\Events\EntrySaved;
 use Statamic\Facades\Blueprint;
 use Statamic\Facades\Collection;
 use Statamic\Facades\Entry;
+use Statamic\Facades\Taxonomy;
+use Statamic\Facades\Term;
 use Statamic\Facades\User;
 use Statamic\Git\CommitJob;
 use Statamic\Git\Subscriber as GitSubscriber;
@@ -63,6 +69,229 @@ function sweepOutcomes(Sweep $sweep): array
 {
     return collect(iterator_to_array(app(SweepStore::class)->records($sweep)))->pluck('outcome', 'reference')->all();
 }
+
+function stopApplyBookkeeping(string $directory, Closure $afterWrite, int $chunk = 1): void
+{
+    $files = new class($afterWrite, $chunk) extends Filesystem
+    {
+        public bool $armed = true;
+
+        public function __construct(private readonly Closure $afterWrite, private readonly int $chunk) {}
+
+        public function put($path, $contents, $lock = false)
+        {
+            // Stop the first matching write, then allow recovery to proceed.
+            if ($this->armed && str_starts_with(basename($path), sprintf('items-%04d.yaml', $this->chunk)) && ($this->afterWrite)()) {
+                $this->armed = false;
+
+                return false;
+            }
+
+            return parent::put($path, $contents, $lock);
+        }
+    };
+
+    app()->instance(SweepStore::class, new SweepStore($directory, $files));
+}
+
+it('undoes only the content saved before apply stopped halfway through a chunk', function () {
+    foreach (['p1', 'p2', 'p3', 'p4'] as $id) {
+        makePage($id, ['title' => "Acme {$id}"]);
+    }
+
+    $preview = previewSweep();
+    stopApplyBookkeeping($this->sweepPath, fn () => Entry::find('p2')->get('title') === 'Apex p2');
+    $sweeps = app(Sweeps::class);
+    $store = app(SweepStore::class);
+
+    expect(fn () => $sweeps->apply($preview, null, now: true))->toThrow(RuntimeException::class, 'Could not save');
+
+    $failed = $store->find($preview->id);
+    expect($failed->status)->toBe(Status::Failed)
+        ->and($sweeps->undoable($failed))->toBeTrue()
+        ->and(Entry::find('p1')->get('title'))->toBe('Apex p1')
+        ->and(Entry::find('p2')->get('title'))->toBe('Apex p2')
+        ->and(Entry::find('p3')->get('title'))->toBe('Acme p3')
+        ->and(Entry::find('p4')->get('title'))->toBe('Acme p4');
+
+    // The chunk is still the preview. Only the first save has a receipt.
+    $this->actingAs($this->admin)->get(cp_route('sweep.sweeps.show', $preview->id))
+        ->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('sweep.status', 'failed')
+            ->where('sweep.working', false)
+            ->where('mayUndo', true)
+            ->where('sweep.undoable', true)
+            ->where('items.data.0.outcome', Applier::APPLIED)
+            ->where('items.data.1.outcome', Applier::INTERRUPTED)
+            ->where('items.data.2.outcome', null));
+
+    expect($sweeps->undo($failed, null, now: true))->toBeTrue();
+    $finished = $store->find($preview->id);
+
+    expect($finished->status)->toBe(Status::Undone)
+        ->and($store->hasApplyRecords($preview->id))->toBeFalse()
+        ->and($finished->undoTally[Applier::RESTORED])->toBe(2);
+    foreach (['p1', 'p2', 'p3', 'p4'] as $id) {
+        expect(Entry::find($id)->get('title'))->toBe("Acme {$id}");
+    }
+});
+
+it('offers undo for a finished chunk when the next chunk cannot start', function () {
+    for ($i = 0; $i <= SweepStore::CHUNK; $i++) {
+        makePage(sprintf('page-%03d', $i), ['title' => "Acme {$i}"]);
+    }
+    $preview = previewSweep();
+    stopApplyBookkeeping($this->sweepPath, fn () => true, chunk: 2);
+    $sweeps = app(Sweeps::class);
+    $store = app(SweepStore::class);
+
+    expect(fn () => $sweeps->apply($preview, null, now: true))->toThrow(RuntimeException::class, 'Could not save');
+    $failed = $store->find($preview->id);
+    expect($failed->status)->toBe(Status::Failed)
+        ->and($store->hasApplyRecords($preview->id))->toBeFalse()
+        ->and($failed->applyTally[Applier::APPLIED])->toBe(SweepStore::CHUNK)
+        ->and(Entry::find('page-000')->get('title'))->toBe('Apex 0')
+        ->and(Entry::find('page-100')->get('title'))->toBe('Acme 100')
+        ->and($sweeps->undoable($failed))->toBeTrue()
+        ->and($sweeps->undo($failed, null, now: true))->toBeTrue()
+        ->and($store->find($preview->id)->undoTally[Applier::RESTORED])->toBe(SweepStore::CHUNK)
+        ->and(Entry::find('page-000')->get('title'))->toBe('Acme 0');
+});
+
+it('reconciles a stopped worker without saving the same entry again', function () {
+    foreach (['p1', 'p2', 'p3'] as $id) {
+        makePage($id, ['title' => "Acme {$id}"]);
+    }
+
+    $preview = previewSweep('Acme', 'Acme plus');
+    Queue::fake([ApplySweep::class]);
+    stopApplyBookkeeping($this->sweepPath, fn () => Entry::find('p2')->get('title') === 'Acme plus p2');
+    $sweeps = app(Sweeps::class);
+    $store = app(SweepStore::class);
+    $saved = [];
+    Event::listen(EntrySaved::class, function (EntrySaved $event) use (&$saved) {
+        $saved[] = $event->entry->id();
+    });
+    expect($sweeps->apply($preview, null))->toBeTrue();
+
+    // Stop the worker before its outer failure handler can set the status.
+    expect(fn () => app(Applier::class)->apply($preview->id, null))->toThrow(RuntimeException::class, 'Could not save');
+    $stopped = $store->find($preview->id);
+    expect($stopped->status)->toBe(Status::Applying)
+        ->and($sweeps->undoable($stopped))->toBeTrue();
+
+    $store->withWriteLock($preview->id, function () use ($stopped, $sweeps) {
+        expect($sweeps->undoable($stopped))->toBeFalse()
+            ->and($sweeps->undo($stopped, null, now: true))->toBeFalse()
+            ->and($sweeps->runApply($stopped->id, null))->toBeFalse();
+    });
+
+    $this->actingAs($this->admin)->get(cp_route('sweep.sweeps.show', $preview->id))
+        ->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('sweep.status', 'failed')
+            ->where('sweep.working', false)
+            ->where('sweep.undoable', true));
+
+    (new ApplySweep($preview->id, null))->handle($sweeps);
+    $finished = $store->find($preview->id);
+
+    expect($saved)->toBe(['p1', 'p2', 'p3'])
+        ->and($finished->status)->toBe(Status::Applied)
+        ->and($finished->applyTally[Applier::APPLIED])->toBe(3)
+        ->and($sweeps->undo($finished, null, now: true))->toBeTrue();
+    foreach (['p1', 'p2', 'p3'] as $id) {
+        expect(Entry::find($id)->get('title'))->toBe("Acme {$id}");
+    }
+});
+
+it('keeps preview choices and restores a long field after a late request and an interrupted save', function () {
+    $original = 'Acme '.str_repeat('word ', 1000).'Acme';
+    makePage('p1', ['title' => $original]);
+    makePage('p2', ['title' => 'Acme two']);
+    $preview = previewSweep('Acme', 'Acme plus');
+    stopApplyBookkeeping($this->sweepPath, fn () => str_starts_with(Entry::find('p1')->get('title'), 'Acme plus'));
+    $sweeps = app(Sweeps::class);
+    $store = app(SweepStore::class);
+
+    expect($sweeps->select($preview, 0, false, 0, 1))->toBeTrue()
+        ->and($sweeps->select($preview, 1, false, null, null))->toBeTrue();
+    expect(fn () => $sweeps->apply($preview, null, now: true))->toThrow(RuntimeException::class, 'Could not save');
+
+    expect($sweeps->select($preview, 0, true, 0, 1))->toBeFalse()
+        ->and(Entry::find('p1')->get('title'))->toBe('Acme plus '.substr($original, 5))
+        ->and($sweeps->undo($store->find($preview->id), null, now: true))->toBeTrue()
+        ->and(Entry::find('p1')->get('title'))->toBe($original)
+        ->and(Entry::find('p2')->get('title'))->toBe('Acme two');
+});
+
+it('finds a renamed term to undo after apply stops before recording the save', function () {
+    Taxonomy::make('tags')->save();
+    Term::make()->taxonomy('tags')->slug('acme')->dataForLocale('default', ['title' => 'Acme'])->save();
+
+    $preview = previewSweep('acme', 'Apex Systems', scope: new Scope(collections: [], slugs: true));
+    stopApplyBookkeeping($this->sweepPath, fn () => Term::find('tags::apex-systems') !== null);
+    $sweeps = app(Sweeps::class);
+    $store = app(SweepStore::class);
+
+    expect(fn () => $sweeps->apply($preview, null, now: true))->toThrow(RuntimeException::class, 'Could not save');
+    expect(Term::find('tags::apex-systems')?->slug())->toBe('apex-systems')
+        ->and($sweeps->undo($store->find($preview->id), null, now: true))->toBeTrue();
+    expect(Term::find('tags::acme')?->slug())->toBe('acme')
+        ->and($store->find($preview->id)->undoTally[Applier::RESTORED])->toBe(1);
+});
+
+it('preserves an independent edit when recovery cannot confirm the planned save', function () {
+    makePage('p1', ['title' => 'Acme one']);
+    $preview = previewSweep();
+    Queue::fake([ApplySweep::class, CommitJob::class]);
+    $sweeps = app(Sweeps::class);
+    $store = app(SweepStore::class);
+    expect($sweeps->apply($preview, null))->toBeTrue();
+
+    $intent = $store->readChunk($preview->id, 1)[0];
+    $intent['reference_after'] = $intent['reference'];
+    $intent['changes'][0]['after_hash'] = SweepStore::hash('Apex one');
+    $store->writeApplyRecord($preview->id, 1, 0, $intent);
+    Entry::find('p1')->set('title', 'Revised by an editor')->save();
+    config(['statamic.git.enabled' => true, 'statamic.git.automatic' => true]);
+
+    (new ApplySweep($preview->id, null))->handle($sweeps);
+    $finished = $store->find($preview->id);
+
+    expect($finished->applyTally[Applier::APPLIED])->toBe(0)
+        ->and($finished->applyTally[Applier::INTERRUPTED])->toBe(1)
+        ->and($sweeps->undo($finished, null, now: true))->toBeTrue()
+        ->and($store->find($preview->id)->undoTally[Applier::CONFLICT])->toBe(1)
+        ->and(Entry::find('p1')->get('title'))->toBe('Revised by an editor');
+    Queue::assertNotPushed(CommitJob::class);
+});
+
+it('leaves an unrelated term at the planned new address untouched', function () {
+    Taxonomy::make('tags')->save();
+    Term::make()->taxonomy('tags')->slug('acme')->dataForLocale('default', ['title' => 'Original'])->save();
+    $preview = previewSweep('acme', 'apex', scope: new Scope(collections: [], slugs: true));
+    Queue::fake([ApplySweep::class]);
+    $sweeps = app(Sweeps::class);
+    $store = app(SweepStore::class);
+    expect($sweeps->apply($preview, null))->toBeTrue();
+
+    $intent = $store->readChunk($preview->id, 1)[0];
+    $intent['reference_after'] = 'term::tags::apex::default';
+    $intent['changes'][0]['after_hash'] = SweepStore::hash('apex');
+    $intent['renamed_term_fingerprint'] = Fingerprint::of(['title' => 'Original', 'slug' => 'apex']);
+    $store->writeApplyRecord($preview->id, 1, 0, $intent);
+
+    Term::find('tags::acme')->delete();
+    Term::make()->taxonomy('tags')->slug('apex')->dataForLocale('default', ['title' => 'New term'])->save();
+
+    (new ApplySweep($preview->id, null))->handle($sweeps);
+    $finished = $store->find($preview->id);
+
+    expect($finished->applyTally[Applier::APPLIED])->toBe(0)
+        ->and($finished->applyTally[Applier::INTERRUPTED])->toBe(1)
+        ->and($sweeps->undo($finished, null, now: true))->toBeTrue()
+        ->and(Term::find('tags::apex')?->title())->toBe('New term');
+});
 
 it('changes only the bold text in Bard and keeps the mark, end to end: acceptance 1', function () {
     $body = [['type' => 'paragraph', 'content' => [

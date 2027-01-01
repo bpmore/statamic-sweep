@@ -43,6 +43,7 @@ final class Sweep
         public array $undoTally = [],
         public ?string $error = null,
         public bool $pruned = false,
+        public ?string $applyStartedAt = null,
     ) {}
 
     /**
@@ -62,6 +63,7 @@ final class Sweep
             'chunks' => $this->chunks,
             'progress' => $this->progress,
             'applied_at' => $this->appliedAt,
+            'apply_started_at' => $this->applyStartedAt,
             'applied_by' => $this->appliedBy,
             'apply_tally' => $this->applyTally,
             'undone_at' => $this->undoneAt,
@@ -96,6 +98,7 @@ final class Sweep
             undoTally: (array) ($values['undo_tally'] ?? []),
             error: $values['error'] ?? null,
             pruned: (bool) ($values['pruned'] ?? false),
+            applyStartedAt: $values['apply_started_at'] ?? null,
         );
     }
 }

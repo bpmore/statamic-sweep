@@ -57,6 +57,7 @@ Each one changes a task below. Until it is answered, its task says **(waits on D
 ## Phase 6: Undo and history
 
 - [x] Undo: restore before values only where the current value still equals the after value; list the rest as conflicts. Byte-identical restore. Acceptance 5.
+- [x] [#7](https://github.com/bpmore/statamic-sweep/issues/7) Recover changes when Apply stops between a content save and its receipt.
 - [x] Retention: undo available for 30 days (config), pruned on a schedule
 - [x] Status per sweep: previewed, applied, undone, partially undone
 
@@ -82,6 +83,12 @@ Each one changes a task below. Until it is answered, its task says **(waits on D
 
 ## Notes
 <!-- Record surprises, decisions and blockers here. If a task is wrong or blocked, write why and stop. -->
+
+### 2026-12-31: Interrupted Apply and Undo
+
+- Preview choices, Apply, Undo and pruning share one file lock per sweep. A second choice waits up to three seconds and checks the preview again. The operating system releases the lock if a worker exits.
+- A stopped batch can have saved changes even when the current chunk still looks like a preview. The results page shows confirmed saves and flags unconfirmed ones. Undo checks the saved field values before restoring them.
+- On an isolated Statamic 6.45.0 site, a worker exited during the second entry save. A fresh worker finished all three entries with one save each. Undo restored the original titles. A separate run went straight to Undo and preserved a later edit.
 
 ### 2026-12-31: Preview choices and Apply
 

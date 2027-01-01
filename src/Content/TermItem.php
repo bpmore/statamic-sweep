@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Bpmore\Sweep\Content;
 
+use Illuminate\Support\Str;
 use Statamic\Contracts\Auth\User;
 use Statamic\Contracts\Taxonomies\Term;
 
@@ -32,6 +33,26 @@ final class TermItem implements Item
     public function reference(): string
     {
         return self::referenceFor((string) $this->term->id(), (string) $this->term->locale());
+    }
+
+    private function hasCanonicalSlug(): bool
+    {
+        return $this->slugs && $this->site() === $this->term->taxonomy()->sites()->first();
+    }
+
+    public function storedSlug(string $slug): string
+    {
+        return $this->hasCanonicalSlug() ? Str::slug($slug) : $slug;
+    }
+
+    /** Predict the reference before Statamic moves a term to a new slug. */
+    public function referenceAfter(array $data): string
+    {
+        if (! $this->hasCanonicalSlug() || ! isset($data['slug'])) {
+            return $this->reference();
+        }
+
+        return self::referenceFor($this->term->taxonomyHandle().'::'.$this->storedSlug($data['slug']), $this->site());
     }
 
     public function kind(): string

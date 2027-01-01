@@ -8,6 +8,7 @@ use Bpmore\Sweep\Content\FieldTree;
 use Bpmore\Sweep\Content\Fingerprint;
 use Bpmore\Sweep\Content\Item;
 use Bpmore\Sweep\Content\Items;
+use Bpmore\Sweep\Content\TermItem;
 use Bpmore\Sweep\Engine\Hit;
 use Bpmore\Sweep\Engine\Matcher;
 use Bpmore\Sweep\Engine\Paths;
@@ -52,6 +53,8 @@ final class Applier
 
     public const FAILED = 'failed';
 
+    public const INTERRUPTED = 'interrupted';
+
     /** Outcomes an item can end an undo with. */
     public const RESTORED = 'restored';
 
@@ -87,16 +90,21 @@ final class Applier
             return;
         }
 
-        $tally = array_fill_keys([self::APPLIED, self::DESELECTED, self::CHANGED, self::MISSING, self::NOT_PERMITTED, self::WORKING_COPY, self::FAILED], 0);
+        $tally = array_fill_keys([self::APPLIED, self::DESELECTED, self::CHANGED, self::MISSING, self::NOT_PERMITTED, self::WORKING_COPY, self::FAILED, self::INTERRUPTED], 0);
         $done = 0;
 
         $wrote = $this->batch(function () use ($sweep, $user, &$tally, &$done): bool {
             $wrote = false;
 
             for ($chunk = 1; $chunk <= $sweep->chunks; $chunk++) {
-                $this->store->updateChunk($sweep->id, $chunk, function (array $records) use ($sweep, $user, &$tally, &$wrote): array {
+                $this->store->updateChunk($sweep->id, $chunk, function (array $records) use ($sweep, $chunk, $user, &$tally, &$wrote): array {
                     foreach ($records as $i => $record) {
-                        $records[$i] = $this->applyOne($sweep, $record, $user);
+                        if (($record['outcome'] ?? null) === null) {
+                            $journal = $this->store->readApplyRecord($sweep->id, $chunk, $i);
+                            $records[$i] = $journal === null
+                                ? $this->applyOne($sweep, $chunk, $i, $record, $user)
+                                : ($this->recoverApply($sweep, $journal) ?? [...$record, 'outcome' => self::FAILED, 'outcome_message' => __('sweep::messages.error_apply_unconfirmed')]);
+                        }
                         $tally[$records[$i]['outcome']]++;
                         $wrote = $wrote || $records[$i]['outcome'] === self::APPLIED;
                     }
@@ -108,6 +116,7 @@ final class Applier
                 $sweep->progress = ['phase' => 'apply', 'done' => $done, 'total' => $sweep->items];
                 $sweep->applyTally = $tally;
                 $this->store->save($sweep);
+                $this->store->clearApplyRecords($sweep->id, $chunk);
             }
 
             return $wrote;
@@ -140,16 +149,35 @@ final class Applier
 
         $tally = array_fill_keys([self::RESTORED, self::PARTIAL, self::CONFLICT, self::MISSING, self::NOT_PERMITTED, self::FAILED], 0);
         $done = 0;
+        $applied = 0;
 
-        $wrote = $this->batch(function () use ($sweep, $user, &$tally, &$done): bool {
+        $wrote = $this->batch(function () use ($sweep, $user, &$tally, &$done, &$applied): bool {
             $wrote = false;
 
             for ($chunk = 1; $chunk <= $sweep->chunks; $chunk++) {
-                $this->store->updateChunk($sweep->id, $chunk, function (array $records) use ($sweep, $user, &$tally, &$wrote, &$done): array {
+                $this->store->updateChunk($sweep->id, $chunk, function (array $records) use ($sweep, $chunk, $user, &$tally, &$wrote, &$done, &$applied): array {
                     foreach ($records as $i => $record) {
                         $done++;
 
-                        if (($record['outcome'] ?? null) !== self::APPLIED || isset($record['undo'])) {
+                        if (($record['outcome'] ?? null) === null && ($journal = $this->store->readApplyRecord($sweep->id, $chunk, $i)) !== null) {
+                            $record = $this->recoverApply($sweep, $journal) ?? $record;
+                        }
+
+                        if (($record['outcome'] ?? null) === self::INTERRUPTED) {
+                            $records[$i] = [...$record, 'undo' => self::CONFLICT];
+                            $tally[self::CONFLICT]++;
+
+                            continue;
+                        }
+
+                        if (($record['outcome'] ?? null) !== self::APPLIED) {
+                            continue;
+                        }
+
+                        $applied++;
+                        if (isset($record['undo'])) {
+                            $tally[$record['undo']]++;
+
                             continue;
                         }
 
@@ -163,7 +191,9 @@ final class Applier
 
                 $sweep->progress = ['phase' => 'undo', 'done' => $done, 'total' => $sweep->items];
                 $sweep->undoTally = $tally;
+                $sweep->applyTally[self::APPLIED] = max($applied, $sweep->applyTally[self::APPLIED] ?? 0);
                 $this->store->save($sweep);
+                $this->store->clearApplyRecords($sweep->id, $chunk);
             }
 
             return $wrote;
@@ -212,7 +242,7 @@ final class Applier
 
             if (is_string($current) && SweepStore::hash($current) === $change['after_hash']) {
                 try {
-                    $before = Matcher::revert($current, self::selectedHits($change));
+                    $before = $change['before_normalized_slug'] ?? Matcher::revert($current, self::selectedHits($change));
                 } catch (RuntimeException) {
                     $before = null;
                 }
@@ -237,6 +267,19 @@ final class Applier
         }
 
         try {
+            if ($item instanceof TermItem) {
+                $target = $item->referenceAfter($data);
+                if ($target !== $item->reference() && $this->items->findFor($target, $sweep->scope)?->reference() === $target) {
+                    foreach ($record['changes'] as $c => $change) {
+                        if (($change['undo'] ?? null) === self::RESTORED) {
+                            $record['changes'][$c]['undo'] = self::CONFLICT;
+                        }
+                    }
+
+                    return [...$record, 'undo' => self::CONFLICT];
+                }
+            }
+
             $item->write($data, self::undoMessage($sweep), $user);
         } catch (Throwable $e) {
             foreach ($record['changes'] as $c => $change) {
@@ -255,7 +298,7 @@ final class Applier
      * @param  array<string, mixed>  $record
      * @return array<string, mixed>
      */
-    private function applyOne(Sweep $sweep, array $record, ?User $user): array
+    private function applyOne(Sweep $sweep, int $chunk, int $index, array $record, ?User $user): array
     {
         $record['outcome_message'] = null;
 
@@ -299,21 +342,92 @@ final class Applier
             }
 
             $after = Matcher::apply($current, $hits);
+            if ($item instanceof TermItem && $change['path'] === ['slug'] && ($slug = $item->storedSlug($after)) !== $after) {
+                $after = $slug;
+                $record['changes'][$c]['before_normalized_slug'] = $current;
+            }
+
             $data = Paths::set($data, $change['path'], $after);
             $record['changes'][$c]['after_hash'] = SweepStore::hash($after);
         }
 
+        $record['reference_after'] = $item instanceof TermItem ? $item->referenceAfter($data) : $item->reference();
+        if ($record['reference_after'] !== $item->reference()) {
+            if ($this->items->findFor($record['reference_after'], $sweep->scope)?->reference() === $record['reference_after']) {
+                return [...$record, 'outcome' => self::FAILED, 'outcome_message' => __('sweep::messages.error_term_slug_taken')];
+            }
+
+            // The slug alone cannot identify a moved term. Another term
+            // created at that address after an interruption has the same ID.
+            $record['renamed_term_fingerprint'] = Fingerprint::of($data);
+        }
+
+        // Keep the undo information before calling the content driver.
+        // A worker can stop after the driver writes but before it returns.
+        $this->store->writeApplyRecord($sweep->id, $chunk, $index, $record);
+
         try {
             $item->write($data, self::message($sweep), $user);
         } catch (Throwable $e) {
-            foreach ($record['changes'] as $c => $change) {
-                unset($record['changes'][$c]['after_hash']);
-            }
+            $record = [...($this->recoverApply($sweep, $record) ?? [...$record, 'outcome' => self::FAILED]), 'outcome_message' => $e->getMessage()];
+            $this->store->writeApplyRecord($sweep->id, $chunk, $index, $record);
 
-            return [...$record, 'outcome' => self::FAILED, 'outcome_message' => $e->getMessage()];
+            return $record;
         }
 
-        return [...$record, 'outcome' => self::APPLIED, 'reference_after' => $item->reference()];
+        $record = [...$record, 'outcome' => self::APPLIED, 'reference_after' => $item->reference()];
+        $this->store->writeApplyRecord($sweep->id, $chunk, $index, $record);
+
+        return $record;
+    }
+
+    /**
+     * A receipt needs no reconciliation. Without one, compare live values
+     * with the journal. An exact replacement is evidence of a save, an
+     * unchanged item needs no undo, and a third value is a conflict.
+     *
+     * @param  array<string, mixed>  $record
+     * @return array<string, mixed>|null
+     */
+    private function recoverApply(Sweep $sweep, array $record): ?array
+    {
+        if (($record['outcome'] ?? null) !== null) {
+            return $record;
+        }
+
+        $before = $this->items->findFor($record['reference'], $sweep->scope);
+        $before = $before?->reference() === $record['reference'] ? $before : null;
+        $moved = $record['reference'] !== $record['reference_after'];
+        $after = $moved ? $this->items->findFor($record['reference_after'], $sweep->scope) : $before;
+        $after = $after?->reference() === $record['reference_after'] ? $after : null;
+
+        if (($moved && $before !== null && $after !== null) || ($before === null && $after === null)) {
+            return [...$record, 'outcome' => self::INTERRUPTED];
+        }
+
+        $item = $after ?? $before;
+        $data = $item->data();
+        if ($moved && $after !== null && Fingerprint::of($data) !== ($record['renamed_term_fingerprint'] ?? null)) {
+            return [...$record, 'outcome' => self::INTERRUPTED];
+        }
+
+        $unchanged = $before !== null;
+        foreach ($record['changes'] as $change) {
+            if (! isset($change['after_hash'])) {
+                continue;
+            }
+
+            $current = Paths::get($data, $change['path']);
+            $hash = is_string($current) ? SweepStore::hash($current) : null;
+
+            if ($item->reference() === $record['reference_after'] && $hash === $change['after_hash'] && $hash !== $change['before_hash']) {
+                return [...$record, 'outcome' => self::APPLIED];
+            }
+
+            $unchanged = $unchanged && $hash === $change['before_hash'];
+        }
+
+        return $unchanged ? null : [...$record, 'outcome' => self::INTERRUPTED];
     }
 
     /**

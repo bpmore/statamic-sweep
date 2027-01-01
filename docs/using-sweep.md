@@ -147,6 +147,18 @@ and listed as **Edited since the sweep, so not put back**, because putting the
 old text back would throw their work away. When that happens, the sweep is
 marked **Partly undone**.
 
+If Apply stops partway through, open the sweep in **Sweep history**. Check
+each item to see which saves finished. Sweep flags any save it could not
+confirm. Choose **Undo sweep** to restore changes that reached the site.
+Sweep checks the flagged items too. If someone edited a field since the
+save, Sweep leaves their edit alone and reports a conflict.
+
+If the worker restarts first, it can finish the remaining work without
+saving the same change again. Reopen the sweep to see the latest results.
+
+If Undo itself stops, a field that already went back may appear as a
+conflict when you try again. Check its current value before editing it.
+
 After 30 days the list of changes is removed and the sweep can no longer be
 undone. It stays in the history.
 
